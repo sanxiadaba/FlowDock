@@ -359,6 +359,9 @@ impl App {
         unsafe {
             let _ = ReleaseCapture();
         }
+        // 拖动期间 SetCapture 会让 TrackMouseEvent 失效，松手后必须重新武装，
+        // 否则 WM_MOUSELEAVE 永远不来，mouse_card 卡在 true，贴边卡片就不收缩。
+        self.tracking_card = track_leave(self.card.hwnd);
         // 只是点了一下（没拖动）：保持原来的吸附状态，别因为离边缘近就顺手吸过去
         if self.card.x == self.drag_win.0 && self.card.y == self.drag_win.1 {
             return;
@@ -372,9 +375,13 @@ impl App {
         if right_gap <= edge {
             self.cfg.dock = Dock::Right;
             self.card.x = wa.right - self.card.w;
+            self.expand = 0.0;
+            self.expand_target = 0.0;
         } else if left_gap <= edge {
             self.cfg.dock = Dock::Left;
             self.card.x = wa.left;
+            self.expand = 0.0;
+            self.expand_target = 0.0;
         } else {
             self.cfg.dock = Dock::None;
             self.expand = 0.0;
@@ -438,11 +445,57 @@ impl App {
             if self.fs_hidden {
                 self.fs_hidden = false;
                 if !self.user_hidden {
+                    // 全屏期间 mouse_card / expand 可能停在旧值，恢复时强制收起贴边卡片
+                    self.mouse_card = false;
+                    self.mouse_panel = false;
+                    self.tracking_card = false;
+                    self.tracking_panel = false;
+                    self.expand = 0.0;
+                    self.expand_target = 0.0;
                     unsafe {
                         let _ = ShowWindow(self.card.hwnd, SW_SHOWNOACTIVATE);
                     }
                     self.draw_card();
                 }
+            }
+        }
+    }
+
+    /// 周期性用真实光标位置校正悬停状态：WM_MOUSELEAVE 在拖动、SetCapture、
+    /// 全屏切换之后偶尔会丢，导致 mouse_card 卡住、贴边卡片再也不收缩。
+    fn sync_hover(&mut self) {
+        let (cx, cy) = win32::cursor_pos();
+        let inside = |hwnd: HWND| -> bool {
+            let mut rc = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut rc) }.is_err() {
+                return false;
+            }
+            cx >= rc.left && cx < rc.right && cy >= rc.top && cy < rc.bottom
+        };
+        // 卡片窗口是整块矩形，透明区（阴影/竖条两侧）不接收鼠标，也算没悬停
+        let over_card = inside(self.card.hwnd) && {
+            let mut rc = RECT::default();
+            match unsafe { GetWindowRect(self.card.hwnd, &mut rc) } {
+                Ok(_) => self.card.surface.alpha_at(cx - rc.left, cy - rc.top) >= 24,
+                Err(_) => false,
+            }
+        };
+        let over_panel = self.panel_shown && inside(self.panel.hwnd);
+        if !over_card && self.mouse_card {
+            self.mouse_card = false;
+            self.tracking_card = false;
+        }
+        if !over_panel && self.mouse_panel {
+            self.mouse_panel = false;
+            self.tracking_panel = false;
+        }
+        if !self.pinned && !self.mouse_card && !self.mouse_panel {
+            if self.cfg.dock != Dock::None && self.expand_target > 0.0 {
+                self.expand_target = 0.0;
+                unsafe { SetTimer(Some(self.card.hwnd), TIMER_EXPAND, 16, None) };
+            }
+            if self.panel_shown {
+                self.hide_panel();
             }
         }
     }
@@ -851,6 +904,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }),
                 TIMER_FULLSCREEN => with_app(|a| a.tick_fullscreen()),
                 TIMER_REFRESH => with_app(|a| {
+                    a.sync_hover();
                     if IsWindowVisible(a.card.hwnd).as_bool() {
                         a.draw_card();
                     }
