@@ -16,7 +16,7 @@ pub const DOCK_W: f32 = 16.0;
 pub const DOCK_H: f32 = 48.0;
 
 pub const SETTINGS_W: f32 = 400.0;
-pub const SETTINGS_H: f32 = 384.0;
+pub const SETTINGS_H: f32 = 470.0;
 pub const SETTINGS_MARGIN: f32 = 14.0;
 
 const TEXT: u8 = 32;
@@ -274,8 +274,10 @@ pub struct SLayout {
     pub row_toggle: (f32, f32, f32, f32),
     pub row_opacity: (f32, f32, f32, f32),
     pub row_radius: (f32, f32, f32, f32),
+    pub row_scale: (f32, f32, f32, f32),
     pub toggle: (f32, f32, f32, f32),
     pub track: (f32, f32, f32, f32),
+    pub scale_track: (f32, f32, f32, f32),
     pub reset: (f32, f32, f32, f32),
 }
 
@@ -285,9 +287,11 @@ pub fn settings_layout() -> SLayout {
         row_toggle: (20.0, 70.0, 360.0, 64.0),
         row_opacity: (20.0, 134.0, 360.0, 88.0),
         row_radius: (20.0, 222.0, 360.0, 88.0),
+        row_scale: (20.0, 310.0, 360.0, 88.0),
         toggle: (322.0, 88.0, 44.0, 26.0),
         track: (34.0, 188.0, 312.0, 6.0),
-        reset: (270.0, 312.0, 96.0, 32.0),
+        scale_track: (34.0, 376.0, 312.0, 6.0),
+        reset: (270.0, 412.0, 96.0, 32.0),
     }
 }
 
@@ -304,8 +308,10 @@ pub fn settings_row_at(x: f32, y: f32) -> u8 {
         2
     } else if inside(l.row_radius, x, y) {
         3
-    } else if inside(l.reset, x, y) {
+    } else if inside(l.row_scale, x, y) {
         4
+    } else if inside(l.reset, x, y) {
+        5
     } else {
         0
     }
@@ -318,6 +324,7 @@ pub enum SettingHit {
     Toggle,
     Opacity,
     Radius,
+    Scale,
     Reset,
 }
 
@@ -331,6 +338,8 @@ pub fn settings_hit(x: f32, y: f32) -> SettingHit {
         SettingHit::Opacity
     } else if inside(l.row_radius, x, y) {
         SettingHit::Radius
+    } else if inside(l.row_scale, x, y) {
+        SettingHit::Scale
     } else if inside(l.reset, x, y) {
         SettingHit::Reset
     } else {
@@ -349,6 +358,13 @@ pub fn opacity_from_x(x: f32) -> u8 {
 
 pub fn radius_from_x(x: f32) -> f32 {
     (track_frac(x) * 16.0).round()
+}
+
+/// 界面缩放：1.0 ~ 2.0，按 5% 一档。
+pub fn scale_from_x(x: f32) -> f32 {
+    let l = settings_layout();
+    let frac = ((x - l.scale_track.0) / l.scale_track.2).clamp(0.0, 1.0);
+    (1.0 + (frac * 20.0).round() / 20.0).clamp(1.0, 2.0)
 }
 
 fn divider(t: &Target, y: f32) {
@@ -374,7 +390,7 @@ fn row_bg(t: &Target, hover: bool, r: (f32, f32, f32, f32)) {
     }
 }
 
-pub fn draw_settings(t: &Target, autostart: bool, opacity: u8, radius: f32, hover: u8) {
+pub fn draw_settings(t: &Target, autostart: bool, opacity: u8, radius: f32, ui_scale: f32, hover: u8) {
     t.clear();
     let l = settings_layout();
     let (x, y) = (SETTINGS_MARGIN, SETTINGS_MARGIN);
@@ -429,12 +445,37 @@ pub fn draw_settings(t: &Target, autostart: bool, opacity: u8, radius: f32, hove
     t.text("圆角", 34.0, 234.0, 200.0, 26.0, 13.0, rgba(TEXT, TEXT, TEXT, 255), Align::Left);
     t.text(&format!("{:.0}", radius), 296.0, 234.0, 70.0, 26.0, 13.0, rgba(120, 120, 120, 255), Align::Right);
     slider(t, 274.0, (radius / 16.0).clamp(0.0, 1.0), DOWN);
+    divider(t, 310.0);
+
+    // 界面缩放
+    row_bg(t, hover == 4, l.row_scale);
+    t.text("界面缩放", 34.0, 322.0, 200.0, 26.0, 13.0, rgba(TEXT, TEXT, TEXT, 255), Align::Left);
+    t.text(
+        &format!("{}%", (ui_scale * 100.0).round() as i32),
+        296.0,
+        322.0,
+        70.0,
+        26.0,
+        13.0,
+        rgba(120, 120, 120, 255),
+        Align::Right,
+    );
+    let (sx, _, sw, _) = l.scale_track;
+    let frac = ((ui_scale - 1.0) / 1.0).clamp(0.0, 1.0);
+    t.fill_round(sx, 376.0, sw, 6.0, 3.0, rgba(233, 233, 233, 255));
+    t.fill_round(sx, 376.0, sw * frac, 6.0, 3.0, rgba(96, 165, 250, 255));
+    let kx = sx + sw * frac;
+    t.fill_circle(kx, 379.0, 9.0, rgba(0, 0, 0, 18));
+    t.fill_circle(kx, 378.5, 8.5, rgba(255, 255, 255, 255));
+    t.stroke_circle(kx, 378.5, 8.5, rgba(0, 0, 0, 28), 1.0);
+    t.fill_circle(kx, 378.5, 3.5, rgba(96, 165, 250, 255));
+    divider(t, 398.0);
 
     // 底部
     t.text(
         "拖动滑块即时生效，设置自动保存",
         34.0,
-        320.0,
+        410.0,
         220.0,
         20.0,
         11.0,
@@ -442,6 +483,6 @@ pub fn draw_settings(t: &Target, autostart: bool, opacity: u8, radius: f32, hove
         Align::Left,
     );
     let (rx, ry, rw, rh) = l.reset;
-    t.fill_round(rx, ry, rw, rh, 8.0, if hover == 4 { rgba(238, 238, 238, 255) } else { rgba(245, 245, 245, 255) });
+    t.fill_round(rx, ry, rw, rh, 8.0, if hover == 5 { rgba(238, 238, 238, 255) } else { rgba(245, 245, 245, 255) });
     t.text("恢复默认", rx, ry, rw, rh, 12.0, rgba(70, 70, 70, 255), Align::Center);
 }

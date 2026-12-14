@@ -27,6 +27,8 @@ pub struct Config {
     pub opacity: u8,
     pub autostart: bool,
     pub dock: Dock,
+    /// 界面缩放倍数（在系统 DPI 之上再乘一次），1.0 = 跟随系统
+    pub ui_scale: f32,
 }
 
 impl Default for Config {
@@ -38,6 +40,7 @@ impl Default for Config {
             opacity: 245,
             autostart: false,
             dock: Dock::None,
+            ui_scale: 1.0,
         }
     }
 }

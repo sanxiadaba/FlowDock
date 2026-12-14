@@ -76,8 +76,11 @@ struct App {
     card: Win,
     panel: Win,
     settings: Win,
+    renderer: Renderer,
     sampler: Arc<Sampler>,
     cfg: Config,
+    /// 当前显示器原始 DPI（96 / 120 / 144 …），不含用户自定义缩放
+    sys_dpi: f32,
     dpi: f32,
     panel_shown: bool,
     panel_alpha: f32,
@@ -152,7 +155,14 @@ impl App {
 
     fn draw_settings(&self) {
         self.settings.target.begin();
-        ui::draw_settings(&self.settings.target, self.cfg.autostart, self.cfg.opacity, self.cfg.radius, self.settings_hover);
+        ui::draw_settings(
+            &self.settings.target,
+            self.cfg.autostart,
+            self.cfg.opacity,
+            self.cfg.radius,
+            self.cfg.ui_scale,
+            self.settings_hover,
+        );
         self.settings.target.end();
         self.settings
             .surface
@@ -500,9 +510,113 @@ impl App {
                     self.draw_panel();
                 }
             }
+            Some(SettingHit::Scale) => {
+                self.cfg.ui_scale = ui::scale_from_x(dx);
+                let dpi = self.sys_dpi;
+                self.rebuild(dpi);
+                self.cfg.save();
+            }
             _ => {}
         }
         self.draw_settings();
+    }
+
+    /// 按新的系统 DPI / 用户缩放重建三块表面和窗口。卡片的 DIP 位置保持不变。
+    fn rebuild(&mut self, new_sys_dpi: f32) {
+        let old_scale = self.dpi / 96.0;
+        let new_scale = ((new_sys_dpi / 96.0) * self.cfg.ui_scale).max(0.5);
+        if (new_scale - old_scale).abs() < 0.001 {
+            self.sys_dpi = new_sys_dpi;
+            return;
+        }
+
+        let dip_x = self.card.x as f32 / old_scale;
+        let dip_y = self.card.y as f32 / old_scale;
+        let new_dpi = 96.0 * new_scale;
+        let card_w = ((ui::CARD_W + ui::CARD_MARGIN * 2.0) * new_scale).round() as i32;
+        let card_h = ((ui::CARD_H + ui::CARD_MARGIN * 2.0) * new_scale).round() as i32;
+        let panel_w = (ui::PANEL_W * new_scale).round() as i32;
+        let panel_h = (ui::PANEL_H * new_scale).round() as i32;
+        let settings_w = (ui::SETTINGS_W * new_scale).round() as i32;
+        let settings_h = (ui::SETTINGS_H * new_scale).round() as i32;
+
+        let card_surface = Surface::new(card_w, card_h);
+        let panel_surface = Surface::new(panel_w, panel_h);
+        let settings_surface = Surface::new(settings_w, settings_h);
+        let card_target = match self.renderer.target(card_surface.dc, card_w, card_h, new_dpi) {
+            Ok(t) => t,
+            Err(e) => {
+                gfx::log(&format!("rebuild card target failed: {e:?}"));
+                return;
+            }
+        };
+        let panel_target = match self.renderer.target(panel_surface.dc, panel_w, panel_h, new_dpi) {
+            Ok(t) => t,
+            Err(e) => {
+                gfx::log(&format!("rebuild panel target failed: {e:?}"));
+                return;
+            }
+        };
+        let settings_target = match self.renderer.target(settings_surface.dc, settings_w, settings_h, new_dpi) {
+            Ok(t) => t,
+            Err(e) => {
+                gfx::log(&format!("rebuild settings target failed: {e:?}"));
+                return;
+            }
+        };
+
+        let wa = win32::work_area_at((dip_x * new_scale).round() as i32, (dip_y * new_scale).round() as i32);
+        let mut x = (dip_x * new_scale).round() as i32;
+        let mut y = (dip_y * new_scale).round() as i32;
+        match self.cfg.dock {
+            Dock::Right => x = wa.right - card_w,
+            Dock::Left => x = wa.left,
+            Dock::None => x = x.clamp(wa.left, (wa.right - card_w).max(wa.left)),
+        }
+        y = y.clamp(wa.top, (wa.bottom - card_h).max(wa.top));
+
+        // 先换 target 再换 surface，确保 DC 在 target 释放后才销毁
+        self.card.target = card_target;
+        self.panel.target = panel_target;
+        self.settings.target = settings_target;
+        self.card.surface = card_surface;
+        self.panel.surface = panel_surface;
+        self.settings.surface = settings_surface;
+
+        self.sys_dpi = new_sys_dpi;
+        self.dpi = new_dpi;
+        self.card.w = card_w;
+        self.card.h = card_h;
+        self.card.x = x;
+        self.card.y = y;
+        self.panel.w = panel_w;
+        self.panel.h = panel_h;
+        self.settings.w = settings_w;
+        self.settings.h = settings_h;
+        self.cfg.x = Some(x);
+        self.cfg.y = Some(y);
+
+        unsafe {
+            let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            let _ = SetWindowPos(self.card.hwnd, None, x, y, card_w, card_h, flags);
+            let _ = SetWindowPos(self.panel.hwnd, None, 0, 0, panel_w, panel_h, flags);
+            let _ = SetWindowPos(self.settings.hwnd, None, 0, 0, settings_w, settings_h, flags);
+        }
+
+        self.draw_card();
+        if self.panel_shown {
+            let (px, py) = self.panel_pos();
+            self.panel.x = px;
+            self.panel.y = py;
+            self.draw_panel();
+        }
+        if self.settings_shown {
+            let (sx, sy) = self.settings_pos();
+            self.settings.x = sx;
+            self.settings.y = sy;
+            self.draw_settings();
+        }
+        gfx::log(&format!("rebuild scale: {:.3} card={}x{}", new_scale, card_w, card_h));
     }
 }
 
@@ -642,11 +756,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             SettingHit::Reset => {
                                 a.cfg.radius = 6.0;
                                 a.cfg.opacity = 252;
+                                a.cfg.ui_scale = 1.0;
+                                let dpi = a.sys_dpi;
+                                a.rebuild(dpi);
                                 a.cfg.save();
                                 a.draw_card();
                                 a.draw_settings();
                             }
-                            h @ (SettingHit::Opacity | SettingHit::Radius) => {
+                            h @ (SettingHit::Opacity | SettingHit::Radius | SettingHit::Scale) => {
                                 a.slider = Some(h);
                                 SetCapture(hwnd);
                                 a.slider_to(cx);
@@ -781,8 +898,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
-            // 全屏游戏改分辨率 / 任务栏挪位置后，贴边的卡片要重新贴回边缘
+            // 全屏游戏改分辨率 / 任务栏挪位置 / 缩放比例变化后，按新 DPI 重建并重新贴边
             with_app(|a| {
+                let new_dpi = win32::dpi_for_window(a.card.hwnd);
+                if (new_dpi - a.sys_dpi).abs() > 0.5 {
+                    a.rebuild(new_dpi);
+                }
                 let wa = win32::work_area_at(a.card.x + a.card.w / 2, a.card.y + a.card.h / 2);
                 match a.cfg.dock {
                     Dock::Right => a.card.x = wa.right - a.card.w,
@@ -803,6 +924,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     a.cfg.dock, a.card.x, a.card.y
                 ));
             });
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            // wParam 低 16 位是新的 X 轴 DPI；忽略系统建议的矩形，自己按 DIP 位置重排
+            let dpi = (wparam.0 as u32 & 0xFFFF) as f32;
+            gfx::log(&format!("WM_DPICHANGED: {dpi}"));
+            with_app(|a| a.rebuild(dpi));
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
@@ -932,7 +1060,7 @@ fn take_shots(dir: &str, scale: f32) -> Result<()> {
     let settings = Surface::new(sw, sh);
     let t = renderer.target(settings.dc, sw, sh, dpi)?;
     t.begin();
-    ui::draw_settings(&t, false, 252, 6.0, 0);
+    ui::draw_settings(&t, false, 252, 6.0, 1.0, 0);
     t.end();
     save_bmp(&settings, &format!("{dir}/settings.bmp"), bg);
 
@@ -976,10 +1104,11 @@ fn main() -> Result<()> {
     register_classes();
 
     let renderer = Renderer::new()?;
-    let scale = win32::primary_scale();
-    let dpi = 96.0 * scale;
     let sampler = Sampler::start();
     let mut cfg = Config::load();
+    let sys_dpi = 96.0 * win32::primary_scale();
+    let scale = (sys_dpi / 96.0 * cfg.ui_scale).max(0.5);
+    let dpi = 96.0 * scale;
 
     let card_w = ((ui::CARD_W + ui::CARD_MARGIN * 2.0) * scale).round() as i32;
     let card_h = ((ui::CARD_H + ui::CARD_MARGIN * 2.0) * scale).round() as i32;
@@ -1027,8 +1156,10 @@ fn main() -> Result<()> {
             surface: settings_surface,
             target: settings_target,
         },
+        renderer,
         sampler,
         cfg,
+        sys_dpi,
         dpi,
         panel_shown: false,
         panel_alpha: 0.0,

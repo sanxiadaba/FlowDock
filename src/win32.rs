@@ -4,6 +4,7 @@ use std::ffi::c_void;
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
@@ -160,6 +161,11 @@ pub fn primary_scale() -> f32 {
         ReleaseDC(None, dc);
         (dpi / 96.0).max(1.0)
     }
+}
+
+/// 窗口所在显示器的 DPI（PMv2 感知进程里返回真实值）。
+pub fn dpi_for_window(hwnd: HWND) -> f32 {
+    unsafe { GetDpiForWindow(hwnd) as f32 }
 }
 
 pub struct WorkArea {
