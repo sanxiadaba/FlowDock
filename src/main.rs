@@ -269,7 +269,7 @@ impl App {
     fn tick_expand(&mut self) -> bool {
         let t = self.expand_target;
         let e = self.expand;
-        let ne = if (t - e).abs() < 0.02 { t } else { e + (t - e) * 0.35 };
+        let ne = if (t - e).abs() < 0.01 { t } else { e + (t - e) * 0.22 };
         self.expand = ne;
         self.draw_card();
         if self.panel_shown {
@@ -375,19 +375,20 @@ impl App {
         if right_gap <= edge {
             self.cfg.dock = Dock::Right;
             self.card.x = wa.right - self.card.w;
-            self.expand = 0.0;
-            self.expand_target = 0.0;
         } else if left_gap <= edge {
             self.cfg.dock = Dock::Left;
             self.card.x = wa.left;
-            self.expand = 0.0;
-            self.expand_target = 0.0;
         } else {
             self.cfg.dock = Dock::None;
-            self.expand = 0.0;
-            self.expand_target = 0.0;
-            self.pinned = false;
         }
+        // 拖动后一律回到「未固定 + 收起」：pinned=true 配 expand=0 会死锁
+        // （悬停展开后因 pinned 永远不收起）。三分支统一重置。
+        self.pinned = false;
+        if self.panel_shown {
+            self.hide_panel();
+        }
+        self.expand = 0.0;
+        self.expand_target = 0.0;
         self.card.y = self.card.y.clamp(wa.top, (wa.bottom - self.card.h).max(wa.top));
         // 只是点了一下、位置没变就不要写磁盘
         let moved = self.cfg.x != Some(self.card.x) || self.cfg.y != Some(self.card.y);
@@ -402,6 +403,7 @@ impl App {
             let (px, py) = self.panel_pos();
             self.panel.x = px;
             self.panel.y = py;
+            self.draw_panel(); // 立即 present，否则面板位置滞后到下次刷新
         }
     }
 
@@ -414,6 +416,10 @@ impl App {
                 self.user_hidden = true;
             } else {
                 let _ = ShowWindow(self.card.hwnd, SW_SHOWNOACTIVATE);
+                // 隐藏时可能停在展开态；重新显示时先收起，避免闪一下大卡片
+                self.pinned = false;
+                self.expand = 0.0;
+                self.expand_target = 0.0;
                 self.draw_card();
                 self.user_hidden = false;
             }

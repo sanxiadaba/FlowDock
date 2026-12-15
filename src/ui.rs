@@ -13,7 +13,6 @@ pub const PANEL_H: f32 = 278.0;
 pub const PANEL_MARGIN: f32 = 10.0;
 
 pub const DOCK_W: f32 = 16.0;
-pub const DOCK_H: f32 = 48.0;
 
 pub const SETTINGS_W: f32 = 400.0;
 pub const SETTINGS_H: f32 = 470.0;
@@ -78,39 +77,52 @@ pub fn draw_card(t: &Target, up: f64, down: f64, radius: f32) {
     card_rows(t, x, y, up, down, 255);
 }
 
-/// 一段竖直档位：累计点亮——速度越高，亮起的格数越多（1 格 → 2 格 …），
-/// 像信号强度一样一眼可读。矩形、无圆角，1.5× 下边缘是清晰的直边。
-fn dash_half(t: &Target, x: f32, w: f32, y_top: f32, h: f32, v: f64, c: (u8, u8, u8), fade: u8, up: bool) {
+/// 一段竖直档位：累计点亮——速度越高，亮起的格数越多。
+/// 全部按整数物理像素对齐（150% DPI 下 1px = 2/3 DIP），边缘清晰不发糊。
+/// dock 专用配色比卡片更收敛，避免两个高饱和原色在小面积上并列的廉价感。
+const DOCK_UP: (u8, u8, u8) = (232, 142, 34);
+const DOCK_DOWN: (u8, u8, u8) = (42, 164, 98);
+const DOCK_SURFACE: (u8, u8, u8) = (250, 251, 252);
+const DOCK_BORDER: (u8, u8, u8) = (28, 32, 38);
+const DOCK_TRACK: (u8, u8, u8) = (224, 228, 233);
+
+fn dash_half(t: &Target, x: f32, y_top: f32, v: f64, c: (u8, u8, u8), fade: u8, up: bool) {
     if fade == 0 {
         return;
     }
     let dashes = 5u32;
-    let slot = 2.5f32;
-    let gap = ((h - dashes as f32 * slot) / (dashes - 1) as f32).max(1.0);
     let lvl = level(v);
-    // 累计亮格：从 0 格到 5 格；有流量至少亮 1 格
-    let lit = if v <= 0.0 { 0 } else { ((lvl * dashes as f64).round() as u32).max(1) };
+    // 4KB/s 死区：低于此视为无流量，避免 0↔1 格每秒抖动
+    let lit = if v < 4096.0 { 0 } else { ((lvl * dashes as f64).round() as u32).max(1) };
     for i in 0..dashes {
-        // 上传从底（中心侧）往上亮，下载从顶（中心侧）往下亮
+        // 上传从最靠中心的一格往上，下载从最靠中心的一格往下
         let row = if up { dashes - 1 - i } else { i };
-        let dy = y_top + row as f32 * (slot + gap);
+        let dy = y_top + row as f32 * 4.0; // 步长 6 物理像素 = 4 DIP
         let color = if i < lit {
             rgba(c.0, c.1, c.2, fade)
         } else {
-            let a = (fade as f32 * 0.55) as u8;
-            rgba(150, 150, 150, a)
+            rgba(DOCK_TRACK.0, DOCK_TRACK.1, DOCK_TRACK.2, fade)
         };
-        // 整格同宽同高的实心矩形，不用圆角胶囊；清清楚楚
-        t.fill_rect(x, dy.round(), w, slot.round(), color);
+        t.fill_rect(x, dy, 5.333, 2.667, color); // 8×4 物理像素
     }
 }
 
-/// 档位刻度：按 1M / 2M / 4M / 8M / 16M 逐格翻倍，
-/// 1M 亮 1 格、2M 亮 2 格……正好对应 5 格。
+/// 档位刻度：数量级刻度（每格 10×），贴近人对网速的直觉。
+/// 0 格：空闲（< 20KB/s）；1 格：几十 KB/s；2 格：几百 KB/s；
+/// 3 格：几 MB/s；4 格：几十 MB/s；5 格：上百 MB/s。
+/// 这样常见速度落在中间格，不会因为死板的 1M=1格 而长期只亮一格像坏了。
 fn level(bps: f64) -> f64 {
-    let mb = bps / (1024.0 * 1024.0);
-    let v = (1.0f64 + mb).log2() / 5.0; // log2(32)=5，16M 时约 4.09/5→满格
-    v.clamp(0.0, 1.0)
+    const FIRST: f64 = 20.0 * 1024.0; // 20KB/s，第一格起点
+    if bps <= FIRST {
+        return 0.0;
+    }
+    let decades = (bps / FIRST).log10(); // 0..5+，每 +1 代表快 10 倍
+    (decades / 5.0).clamp(0.0, 1.0)
+}
+
+fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// 贴边竖条；`p` 是展开进度（0 = 竖条，1 = 完整卡片）。
@@ -121,26 +133,24 @@ pub fn draw_dock(t: &Target, up: f64, down: f64, dock_right: bool, radius: f32, 
     let w = DOCK_W + (CARD_W - DOCK_W) * p;
     let x = if dock_right { win_w - w } else { 0.0 };
     let y = CARD_MARGIN;
-    // 贴边态只用很小的圆角（近矩形），不要胶囊/椭圆；展开时回到用户设定值
-    let r_edge = 2.0f32;
-    let r = (r_edge + (radius - r_edge) * p).min(w / 2.0);
+    let r = (2.0 + (radius - 2.0) * p).max(0.0).min(w / 2.0);
 
-    // 单层紧阴影：多层大范围阴影在 1.5× 下就是一团糊，去掉。只朝屏幕内侧。
-    let sx_shadow = if dock_right { x - 1.5 } else { x + 1.5 };
-    t.fill_rect(sx_shadow, y - 0.5, w + 1.5, CARD_H + 1.0, rgba(0, 0, 0, 16));
-    t.fill_rect(x, y, w, CARD_H, rgba(255, 255, 255, 255));
-    let ba = 22.0 + 6.0 * p;
-    t.stroke_round(x + 0.5, y + 0.5, w - 1.0, CARD_H - 1.0, r, rgba(0, 0, 0, ba as u8), 1.0);
+    // 干净表面：淡冷白 + 一圈很淡的描边。分层窗口的圆角外是透明背景，
+    // 用「深色外框+内框」会在四角露出黑楔子，所以直接用白底+淡描边。
+    t.fill_round(x, y, w, CARD_H, r, rgba(DOCK_SURFACE.0, DOCK_SURFACE.1, DOCK_SURFACE.2, 255));
+    t.stroke_round(x, y, w, CARD_H, r, rgba(DOCK_BORDER.0, DOCK_BORDER.1, DOCK_BORDER.2, 42), 1.0);
 
-    // 贴边态的内容：上半橙色=上传、下半绿色=下载，累计亮格表达速度。
-    let dash_fade = ((1.0 - (p / 0.6).min(1.0)) as f32 * 255.0) as u8;
+    // 内容交叉淡化：区间重叠，fade 用 smoothstep 削弱逐帧跳变
+    let dash_fade = ((1.0 - smoothstep(0.0, 0.75, p)) * 255.0) as u8;
+    let text_fade = (smoothstep(0.25, 1.0, p) * 255.0) as u8;
     let strip_x = if dock_right { x + w - DOCK_W } else { x };
-    let strip_y = y + (CARD_H - DOCK_H) / 2.0;
-    let dash_h = 20.0;
-    dash_half(t, strip_x + 5.0, 6.0, strip_y + 2.0, dash_h, up, UP, dash_fade, true);
-    dash_half(t, strip_x + 5.0, 6.0, strip_y + DOCK_H - 2.0 - dash_h, dash_h, down, DOWN, dash_fade, false);
-
-    let text_fade = (((p - 0.4) / 0.5).max(0.0) * 255.0) as u8;
+    let bar_x = strip_x + 5.333; // 距边 8 物理像素，8px 宽条居中
+    // 上下两组各 5 格 ×4 DIP = 20 DIP，分别贴上下、中间留 8 DIP 空隙
+    let group = 20.0f32;
+    let top_y = y + 3.0;                 // 上组顶
+    let bot_y = y + CARD_H - 3.0 - group; // 下组顶
+    dash_half(t, bar_x, top_y, up, DOCK_UP, dash_fade, true);
+    dash_half(t, bar_x, bot_y, down, DOCK_DOWN, dash_fade, false);
     if text_fade > 0 {
         card_rows(t, x + w - CARD_W, y, up, down, text_fade);
     }

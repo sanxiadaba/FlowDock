@@ -63,6 +63,10 @@ impl Sampler {
             let mut tick: u64 = 0;
             // 卡片总量永远取物理网卡计数器：代理/TUN/回环都不会把方向算错。
             let mut prev_totals = totals();
+            // 网卡速率做指数平滑：1 秒原始差值抖动很大，档位会来回跳，
+            // 看着像接触不良。EMA 后变化平缓但仍跟得上真实速度。
+            let mut sm_up: f64 = 0.0;
+            let mut sm_down: f64 = 0.0;
             if !demo {
                 refresh_net_tables();
             }
@@ -91,10 +95,14 @@ impl Sampler {
                     refresh_net_tables();
                 }
                 let cur = totals();
-                let nic_up = cur.1.saturating_sub(prev_totals.1);
-                let nic_down = cur.0.saturating_sub(prev_totals.0);
-                c.nic_up.store(nic_up, Ordering::Relaxed);
-                c.nic_down.store(nic_down, Ordering::Relaxed);
+                let raw_up = cur.1.saturating_sub(prev_totals.1) as f64;
+                let raw_down = cur.0.saturating_sub(prev_totals.0) as f64;
+                sm_up = sm_up * 0.65 + raw_up * 0.35;
+                sm_down = sm_down * 0.65 + raw_down * 0.35;
+                c.nic_up.store(sm_up as u64, Ordering::Relaxed);
+                c.nic_down.store(sm_down as u64, Ordering::Relaxed);
+                let nic_up = sm_up as u64;
+                let nic_down = sm_down as u64;
                 prev_totals = cur;
 
                 if !etw_ok {
