@@ -130,14 +130,32 @@ pub fn draw_dock(t: &Target, up: f64, down: f64, dock_right: bool, radius: f32, 
     t.fill_round(x, y, w, CARD_H, r, rgba(255, 255, 255, 255));
     let ba = 11.0 + 5.0 * p;
     t.stroke_round(x + 0.6, y + 0.6, w - 1.2, CARD_H - 1.2, r, rgba(0, 0, 0, ba as u8), 0.6 + 0.4 * p);
+    // 贴屏幕的那侧切平、内侧保留圆角——像火绒那样"吸"在边缘，而不是全圆胶囊。
+    // 随展开淡出，避免 p=0.5 处形状突变。
+    let square_a = ((1.0 - (p / 0.45).min(1.0)) * 255.0) as u8;
+    if square_a > 0 {
+        let cw = r + 1.0;
+        let white = rgba(255, 255, 255, square_a);
+        if dock_right {
+            t.fill_rect(x + w - cw, y, cw, CARD_H, white);
+        } else {
+            t.fill_rect(x, y, cw, CARD_H, white);
+        }
+    }
 
-    // 内容交叉淡入淡出：两段区间重叠，避免 p=0.5 时两侧同时为 0 的空壳帧
-    let dash_fade = ((1.0 - (p / 0.6).min(1.0)) * 255.0) as u8;
+    // 贴边态的内容：上半是 ↑上传、下半是 ↓下载，与展开卡片完全同构。
+    // 箭头是方向语义本身（不靠猜橙/绿），颜色只是辅助；虚线档位保留火绒的档位表达。
+    let dash_fade = ((1.0 - (p / 0.6).min(1.0)) as f32 * 255.0) as u8;
     let strip_x = if dock_right { x + w - DOCK_W } else { x };
     let strip_y = y + (CARD_H - DOCK_H) / 2.0;
-    let half_h = (DOCK_H - 10.0) / 2.0;
-    dash_half(t, strip_x + 6.0, 4.0, strip_y + 3.0, half_h, up, UP, dash_fade);
-    dash_half(t, strip_x + 6.0, 4.0, strip_y + 7.0 + half_h, half_h, down, DOWN, dash_fade);
+    // 上下各 24 DIP：箭头在顶端/底端各占 6 DIP，档位区各占 ~16 DIP，互不重叠
+    if dash_fade > 0 {
+        t.arrow(strip_x + 5.5, strip_y + 0.5, 5.0, true, rgba(UP.0, UP.1, UP.2, dash_fade));
+        t.arrow(strip_x + 5.5, strip_y + DOCK_H - 5.5, 5.0, false, rgba(DOWN.0, DOWN.1, DOWN.2, dash_fade));
+    }
+    let dash_h = 16.0;
+    dash_half(t, strip_x + 6.0, 4.0, strip_y + 7.0, dash_h, up, UP, dash_fade);
+    dash_half(t, strip_x + 6.0, 4.0, strip_y + DOCK_H - 7.0 - dash_h, dash_h, down, DOWN, dash_fade);
 
     let text_fade = (((p - 0.4) / 0.5).max(0.0) * 255.0) as u8;
     if text_fade > 0 {
