@@ -78,37 +78,20 @@ pub fn draw_card(t: &Target, up: f64, down: f64, radius: f32) {
     card_rows(t, x, y, up, down, 255);
 }
 
-/// 一段竖直虚线：只有当前速度所在的那一格上色，其余是浅灰（火绒的做法）。
-fn dash_half(t: &Target, x: f32, w: f32, y_top: f32, h: f32, v: f64, c: (u8, u8, u8), fade: u8) {
-    if fade == 0 {
-        return;
-    }
-    // 档位少一点、每格高一点：1.5× 下是 3~4 个物理像素，边缘干净不发糊。
-    // 去掉半透明光晕——它在深色任务栏旁看起来就是一团模糊。
-    let dashes = 5u32;
-    let slot = 2.4f32;
-    let gap = ((h - dashes as f32 * slot) / (dashes - 1) as f32).max(1.0);
-    let lvl = level(v);
-    let mark = (lvl * (dashes - 1) as f64).round() as u32;
-    for i in 0..dashes {
-        let dy = y_top + (dashes - 1 - i) as f32 * (slot + gap);
-        let active = i == mark;
-        // 激活档略宽略高、实心彩色；其余是更细的灰胶囊，靠尺寸+颜色拉开层次
-        let (dw, dh) = if active { (4.2, slot) } else { (3.2, slot - 0.5) };
-        let dx = x + (w - dw) / 2.0;
-        let ddy = dy + (slot - dh) / 2.0;
-        let a = ((fade as f32) * if active { 1.0 } else { 0.78 }) as u8;
-        let col = if active { rgba(c.0, c.1, c.2, a) } else { rgba(196, 196, 196, a) };
-        t.fill_round(dx, ddy, dw, dh, dh / 2.0, col);
-    }
-}
-
+/// 把无符号速率映射到 0..1。参考上限取 16MB/s：常见家用带宽（几 MB/s）
+/// 落在中段，液柱长度才有区分度；若用 1MB/s 当上限，日常几乎总是满格，
+/// 竖条就退化成两个「开/关」色点，读不出快慢。
 fn level(bps: f64) -> f64 {
-    let v = (1.0f64 + bps / 1024.0).ln() / (1.0f64 + 1024.0).ln();
+    let kb = bps / 1024.0;
+    let v = (1.0f64 + kb).ln() / (1.0f64 + 16384.0).ln();
     v.clamp(0.0, 1.0)
 }
 
-/// 贴边竖条；`p` 是展开进度（0 = 竖条，1 = 完整卡片）。
+fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 pub fn draw_dock(t: &Target, up: f64, down: f64, dock_right: bool, radius: f32, p: f32) {
     t.clear();
     let win_w = CARD_W + CARD_MARGIN * 2.0;
@@ -116,32 +99,64 @@ pub fn draw_dock(t: &Target, up: f64, down: f64, dock_right: bool, radius: f32, 
     let w = DOCK_W + (CARD_W - DOCK_W) * p;
     let x = if dock_right { win_w - w } else { 0.0 };
     let y = CARD_MARGIN;
-    let r = radius.min(w / 2.0);
+    let by = y + (CARD_H - DOCK_H) / 2.0;
 
-    // 统一外壳：整个展开过程中只用一套阴影/边框参数，随 p 平滑变化，
-    // 不再在 p=0.5 硬切换Body导致阴影和边框突然跳一下。
-    // 阴影只朝屏幕内侧扩散（外侧本来就贴着屏幕边缘）。
-    for i in 0..5 {
-        let pad = (5 - i) as f32 * 0.6;
-        let a = (2 + i as u32) as u8; // 2..6，越靠近本体越深
+    let r_edge = radius.min(6.0);
+    let r = (r_edge + (radius - r_edge) * p).min(w / 2.0);
+
+    for i in 0..3 {
+        let pad = (3 - i) as f32 * 0.5;
+        let a = 2u8 << i;
         let sx = if dock_right { x - pad } else { x + pad };
         t.fill_round(sx, y - pad, w + pad, CARD_H + pad * 2.0, r + pad, rgba(0, 0, 0, a));
     }
     t.fill_round(x, y, w, CARD_H, r, rgba(255, 255, 255, 255));
-    let ba = 11.0 + 5.0 * p;
-    t.stroke_round(x + 0.6, y + 0.6, w - 1.2, CARD_H - 1.2, r, rgba(0, 0, 0, ba as u8), 0.6 + 0.4 * p);
+    t.stroke_round(x + 0.6, y + 0.6, w - 1.2, CARD_H - 1.2, r, rgba(0, 0, 0, 22), 0.7);
 
-    // 内容交叉淡入淡出：虚线在前半段淡出，文字在后半段淡入，中间没有突变
-    let dash_fade = ((1.0 - (p / 0.5).min(1.0)) * 255.0) as u8;
-    let strip_x = if dock_right { x + w - DOCK_W } else { x };
-    let strip_y = y + (CARD_H - DOCK_H) / 2.0;
-    let half_h = (DOCK_H - 10.0) / 2.0;
-    dash_half(t, strip_x + 6.0, 4.0, strip_y + 3.0, half_h, up, UP, dash_fade);
-    dash_half(t, strip_x + 6.0, 4.0, strip_y + 7.0 + half_h, half_h, down, DOWN, dash_fade);
+    let sx = if dock_right { x + w - DOCK_W } else { x };
+    let card_left = x + w - CARD_W;
 
-    let text_fade = (((p - 0.5) / 0.5).max(0.0) * 255.0) as u8;
-    if text_fade > 0 {
-        card_rows(t, x + w - CARD_W, y, up, down, text_fade);
+    let track_a = (255.0 * (1.0 - smoothstep(0.0, 0.35, p))) as u8;
+    let arrow_a = (255.0 * (1.0 - smoothstep(0.15, 0.55, p))) as u8;
+    let liquid_a = (255.0 * (1.0 - smoothstep(0.30, 0.75, p))) as u8;
+    let text_a = (255.0 * smoothstep(0.35, 0.8, p)) as u8;
+
+    if arrow_a > 0 {
+        t.arrow(sx + 5.0, by, 6.0, true, rgba(UP.0, UP.1, UP.2, arrow_a));
+        t.arrow(sx + 5.0, by + 41.0, 6.0, false, rgba(DOWN.0, DOWN.1, DOWN.2, arrow_a));
+    }
+
+    if track_a > 0 {
+        t.fill_round(sx + 4.0, by + 7.0, 8.0, 14.0, 4.0, rgba(232, 232, 232, track_a));
+        t.fill_round(sx + 4.0, by + 25.0, 8.0, 14.0, 4.0, rgba(232, 232, 232, track_a));
+        let sep_a = (track_a as f32 * 0.7) as u8;
+        t.fill_rect(sx + 7.0, by + 23.0, 2.0, 1.0, rgba(196, 196, 196, sep_a));
+    }
+
+    if liquid_a > 0 {
+        let morph = smoothstep(0.05, 0.85, p);
+        // 最高只填到 10.5/14 DIP，永远留出一段浅灰空槽，才读得出「几成满」
+        let fh_up = 2.0 + level(up) as f32 * 8.5;
+        let fh_dn = 2.0 + level(down) as f32 * 8.5;
+        let up_cy = (by + 21.0 - fh_up / 2.0) * (1.0 - morph) + (by + 14.0) * morph;
+        let dn_cy = (by + 25.0 + fh_dn / 2.0) * (1.0 - morph) + (by + 36.0) * morph;
+        let lh_up = fh_up + (2.5 - fh_up) * morph;
+        let lh_dn = fh_dn + (2.5 - fh_dn) * morph;
+        let lx = sx + 4.0 + (card_left + 25.0 - (sx + 4.0)) * morph;
+        let lw = 8.0 + 60.0 * morph;
+        let up_y = up_cy - lh_up / 2.0;
+        let dn_y = dn_cy - lh_dn / 2.0;
+        t.fill_round(lx, up_y, lw, lh_up, (lw / 2.0).min(lh_up / 2.0), rgba(UP.0, UP.1, UP.2, liquid_a));
+        t.fill_round(lx, dn_y, lw, lh_dn, (lw / 2.0).min(lh_dn / 2.0), rgba(DOWN.0, DOWN.1, DOWN.2, liquid_a));
+        if morph < 0.9 {
+            let ha = (liquid_a as f32 * 0.6) as u8;
+            t.fill_rect(lx + 1.0, up_y, lw - 2.0, 0.8, rgba(255, 255, 255, ha));
+            t.fill_rect(lx + 1.0, dn_y + lh_dn - 0.8, lw - 2.0, 0.8, rgba(255, 255, 255, ha));
+        }
+    }
+
+    if text_a > 0 {
+        card_rows(t, card_left, y, up, down, text_a);
     }
 }
 
