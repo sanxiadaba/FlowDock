@@ -78,33 +78,38 @@ pub fn draw_card(t: &Target, up: f64, down: f64, radius: f32) {
     card_rows(t, x, y, up, down, 255);
 }
 
-/// 一段竖直虚线：只有当前速度所在的那一格上色，其余是浅灰（火绒的做法）。
-fn dash_half(t: &Target, x: f32, w: f32, y_top: f32, h: f32, v: f64, c: (u8, u8, u8), fade: u8) {
+/// 一段竖直档位：累计点亮——速度越高，亮起的格数越多（1 格 → 2 格 …），
+/// 像信号强度一样一眼可读。矩形、无圆角，1.5× 下边缘是清晰的直边。
+fn dash_half(t: &Target, x: f32, w: f32, y_top: f32, h: f32, v: f64, c: (u8, u8, u8), fade: u8, up: bool) {
     if fade == 0 {
         return;
     }
-    // 档位少一点、每格高一点：1.5× 下是 3~4 个物理像素，边缘干净不发糊。
-    // 去掉半透明光晕——它在深色任务栏旁看起来就是一团模糊。
     let dashes = 5u32;
-    let slot = 2.4f32;
+    let slot = 2.5f32;
     let gap = ((h - dashes as f32 * slot) / (dashes - 1) as f32).max(1.0);
     let lvl = level(v);
-    let mark = (lvl * (dashes - 1) as f64).round() as u32;
+    // 累计亮格：从 0 格到 5 格；有流量至少亮 1 格
+    let lit = if v <= 0.0 { 0 } else { ((lvl * dashes as f64).round() as u32).max(1) };
     for i in 0..dashes {
-        let dy = y_top + (dashes - 1 - i) as f32 * (slot + gap);
-        let active = i == mark;
-        // 激活档略宽略高、实心彩色；其余是更细的灰胶囊，靠尺寸+颜色拉开层次
-        let (dw, dh) = if active { (4.2, slot) } else { (3.2, slot - 0.5) };
-        let dx = x + (w - dw) / 2.0;
-        let ddy = dy + (slot - dh) / 2.0;
-        let a = ((fade as f32) * if active { 1.0 } else { 0.9 }) as u8;
-        let col = if active { rgba(c.0, c.1, c.2, a) } else { rgba(178, 178, 178, a) };
-        t.fill_round(dx, ddy, dw, dh, dh / 2.0, col);
+        // 上传从底（中心侧）往上亮，下载从顶（中心侧）往下亮
+        let row = if up { dashes - 1 - i } else { i };
+        let dy = y_top + row as f32 * (slot + gap);
+        let color = if i < lit {
+            rgba(c.0, c.1, c.2, fade)
+        } else {
+            let a = (fade as f32 * 0.55) as u8;
+            rgba(150, 150, 150, a)
+        };
+        // 整格同宽同高的实心矩形，不用圆角胶囊；清清楚楚
+        t.fill_rect(x, dy.round(), w, slot.round(), color);
     }
 }
 
+/// 档位刻度：按 1M / 2M / 4M / 8M / 16M 逐格翻倍，
+/// 1M 亮 1 格、2M 亮 2 格……正好对应 5 格。
 fn level(bps: f64) -> f64 {
-    let v = (1.0f64 + bps / 1024.0).ln() / (1.0f64 + 1024.0).ln();
+    let mb = bps / (1024.0 * 1024.0);
+    let v = (1.0f64 + mb).log2() / 5.0; // log2(32)=5，16M 时约 4.09/5→满格
     v.clamp(0.0, 1.0)
 }
 
@@ -116,46 +121,24 @@ pub fn draw_dock(t: &Target, up: f64, down: f64, dock_right: bool, radius: f32, 
     let w = DOCK_W + (CARD_W - DOCK_W) * p;
     let x = if dock_right { win_w - w } else { 0.0 };
     let y = CARD_MARGIN;
-    let r = radius.min(w / 2.0);
+    // 贴边态只用很小的圆角（近矩形），不要胶囊/椭圆；展开时回到用户设定值
+    let r_edge = 2.0f32;
+    let r = (r_edge + (radius - r_edge) * p).min(w / 2.0);
 
-    // 统一外壳：整个展开过程中只用一套阴影/边框参数，随 p 平滑变化，
-    // 不再在 p=0.5 硬切换Body导致阴影和边框突然跳一下。
-    // 阴影只朝屏幕内侧扩散（外侧本来就贴着屏幕边缘）。
-    for i in 0..4 {
-        let pad = (4 - i) as f32 * 0.5;
-        let a = (2 + i as u32) as u8; // 2..5，越靠近本体越深
-        let sx = if dock_right { x - pad } else { x + pad };
-        t.fill_round(sx, y - pad, w + pad, CARD_H + pad * 2.0, r + pad, rgba(0, 0, 0, a));
-    }
-    t.fill_round(x, y, w, CARD_H, r, rgba(255, 255, 255, 255));
-    let ba = 11.0 + 5.0 * p;
-    t.stroke_round(x + 0.6, y + 0.6, w - 1.2, CARD_H - 1.2, r, rgba(0, 0, 0, ba as u8), 0.6 + 0.4 * p);
-    // 贴屏幕的那侧切平、内侧保留圆角——像火绒那样"吸"在边缘，而不是全圆胶囊。
-    // 随展开淡出，避免 p=0.5 处形状突变。
-    let square_a = ((1.0 - (p / 0.45).min(1.0)) * 255.0) as u8;
-    if square_a > 0 {
-        let cw = r + 1.0;
-        let white = rgba(255, 255, 255, square_a);
-        if dock_right {
-            t.fill_rect(x + w - cw, y, cw, CARD_H, white);
-        } else {
-            t.fill_rect(x, y, cw, CARD_H, white);
-        }
-    }
+    // 单层紧阴影：多层大范围阴影在 1.5× 下就是一团糊，去掉。只朝屏幕内侧。
+    let sx_shadow = if dock_right { x - 1.5 } else { x + 1.5 };
+    t.fill_rect(sx_shadow, y - 0.5, w + 1.5, CARD_H + 1.0, rgba(0, 0, 0, 16));
+    t.fill_rect(x, y, w, CARD_H, rgba(255, 255, 255, 255));
+    let ba = 22.0 + 6.0 * p;
+    t.stroke_round(x + 0.5, y + 0.5, w - 1.0, CARD_H - 1.0, r, rgba(0, 0, 0, ba as u8), 1.0);
 
-    // 贴边态的内容：上半是 ↑上传、下半是 ↓下载，与展开卡片完全同构。
-    // 箭头是方向语义本身（不靠猜橙/绿），颜色只是辅助；虚线档位保留火绒的档位表达。
+    // 贴边态的内容：上半橙色=上传、下半绿色=下载，累计亮格表达速度。
     let dash_fade = ((1.0 - (p / 0.6).min(1.0)) as f32 * 255.0) as u8;
     let strip_x = if dock_right { x + w - DOCK_W } else { x };
     let strip_y = y + (CARD_H - DOCK_H) / 2.0;
-    // 上下各 24 DIP：箭头在顶端/底端各占 6 DIP，档位区各占 ~16 DIP，互不重叠
-    if dash_fade > 0 {
-        t.arrow(strip_x + 5.5, strip_y + 0.5, 5.0, true, rgba(UP.0, UP.1, UP.2, dash_fade));
-        t.arrow(strip_x + 5.5, strip_y + DOCK_H - 5.5, 5.0, false, rgba(DOWN.0, DOWN.1, DOWN.2, dash_fade));
-    }
-    let dash_h = 16.0;
-    dash_half(t, strip_x + 6.0, 4.0, strip_y + 7.0, dash_h, up, UP, dash_fade);
-    dash_half(t, strip_x + 6.0, 4.0, strip_y + DOCK_H - 7.0 - dash_h, dash_h, down, DOWN, dash_fade);
+    let dash_h = 20.0;
+    dash_half(t, strip_x + 5.0, 6.0, strip_y + 2.0, dash_h, up, UP, dash_fade, true);
+    dash_half(t, strip_x + 5.0, 6.0, strip_y + DOCK_H - 2.0 - dash_h, dash_h, down, DOWN, dash_fade, false);
 
     let text_fade = (((p - 0.4) / 0.5).max(0.0) * 255.0) as u8;
     if text_fade > 0 {
