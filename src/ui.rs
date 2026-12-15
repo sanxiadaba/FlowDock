@@ -12,7 +12,7 @@ pub const PANEL_W: f32 = 300.0;
 pub const PANEL_H: f32 = 278.0;
 pub const PANEL_MARGIN: f32 = 10.0;
 
-pub const DOCK_W: f32 = 16.0;
+pub const DOCK_W: f32 = 13.0;
 
 pub const SETTINGS_W: f32 = 400.0;
 pub const SETTINGS_H: f32 = 470.0;
@@ -84,7 +84,7 @@ const DOCK_UP: (u8, u8, u8) = (232, 142, 34);
 const DOCK_DOWN: (u8, u8, u8) = (42, 164, 98);
 const DOCK_SURFACE: (u8, u8, u8) = (250, 251, 252);
 const DOCK_BORDER: (u8, u8, u8) = (28, 32, 38);
-const DOCK_TRACK: (u8, u8, u8) = (224, 228, 233);
+const DOCK_TRACK: (u8, u8, u8) = (211, 215, 221);
 
 fn dash_half(t: &Target, x: f32, y_top: f32, v: f64, c: (u8, u8, u8), fade: u8, up: bool) {
     if fade == 0 {
@@ -103,7 +103,7 @@ fn dash_half(t: &Target, x: f32, y_top: f32, v: f64, c: (u8, u8, u8), fade: u8, 
         } else {
             rgba(DOCK_TRACK.0, DOCK_TRACK.1, DOCK_TRACK.2, fade)
         };
-        t.fill_rect(x, dy, 5.333, 2.667, color); // 8×4 物理像素
+        t.fill_rect(x, dy, 3.333, 2.667, color); // 5×4 物理像素，纤细但可读
     }
 }
 
@@ -133,18 +133,18 @@ pub fn draw_dock(t: &Target, up: f64, down: f64, dock_right: bool, radius: f32, 
     let w = DOCK_W + (CARD_W - DOCK_W) * p;
     let x = if dock_right { win_w - w } else { 0.0 };
     let y = CARD_MARGIN;
-    let r = (2.0 + (radius - 2.0) * p).max(0.0).min(w / 2.0);
+    let r = (1.0 + (radius - 1.0) * p).max(0.0).min(w / 2.0);
 
     // 干净表面：淡冷白 + 一圈很淡的描边。分层窗口的圆角外是透明背景，
     // 用「深色外框+内框」会在四角露出黑楔子，所以直接用白底+淡描边。
     t.fill_round(x, y, w, CARD_H, r, rgba(DOCK_SURFACE.0, DOCK_SURFACE.1, DOCK_SURFACE.2, 255));
-    t.stroke_round(x, y, w, CARD_H, r, rgba(DOCK_BORDER.0, DOCK_BORDER.1, DOCK_BORDER.2, 42), 1.0);
+    t.stroke_round(x, y, w, CARD_H, r, rgba(DOCK_BORDER.0, DOCK_BORDER.1, DOCK_BORDER.2, 28), 0.667);
 
     // 内容交叉淡化：区间重叠，fade 用 smoothstep 削弱逐帧跳变
     let dash_fade = ((1.0 - smoothstep(0.0, 0.75, p)) * 255.0) as u8;
     let text_fade = (smoothstep(0.25, 1.0, p) * 255.0) as u8;
     let strip_x = if dock_right { x + w - DOCK_W } else { x };
-    let bar_x = strip_x + 5.333; // 距边 8 物理像素，8px 宽条居中
+    let bar_x = strip_x + 3.333; // 5px 宽条居中
     // 上下两组各 5 格 ×4 DIP = 20 DIP，分别贴上下、中间留 8 DIP 空隙
     let group = 20.0f32;
     let top_y = y + 3.0;                 // 上组顶
