@@ -78,18 +78,27 @@ pub fn draw_card(t: &Target, up: f64, down: f64, radius: f32) {
 /// 一段竖直虚线：只有当前速度所在的那一格上色，其余是浅灰（火绒的做法）。
 fn dash_half(t: &Target, x: f32, w: f32, y_top: f32, h: f32, v: f64, c: (u8, u8, u8)) {
     let dashes = 6u32;
-    let dash_h = 1.6;
+    let dash_h = 1.8;
     let gap = ((h - dashes as f32 * dash_h) / (dashes - 1) as f32).max(1.0);
     let lvl = level(v);
     let mark = (lvl * (dashes - 1) as f64).round() as u32;
     for i in 0..dashes {
         let dy = y_top + (dashes - 1 - i) as f32 * (dash_h + gap);
-        let col = if i == mark {
-            rgba(c.0, c.1, c.2, 255)
+        if i == mark {
+            // 激活档位：一圈很淡的同色光晕 + 略高的实心圆角条，做出层次
+            t.fill_round(
+                x - 1.2,
+                dy - 0.9,
+                w + 2.4,
+                dash_h + 1.8,
+                dash_h / 2.0 + 0.9,
+                rgba(c.0, c.1, c.2, 34),
+            );
+            t.fill_round(x, dy, w, dash_h, dash_h / 2.0, rgba(c.0, c.1, c.2, 255));
         } else {
-            rgba(212, 212, 212, 255)
-        };
-        t.fill_round(x, dy, w, dash_h, 1.0, col);
+            // 非激活档位收窄成胶囊形，比激活档细一圈
+            t.fill_round(x + 0.6, dy, w - 1.2, dash_h, dash_h / 2.0, rgba(214, 214, 214, 255));
+        }
     }
 }
 
@@ -100,21 +109,22 @@ fn level(bps: f64) -> f64 {
 
 /// 贴屏幕边缘的那一侧做成直角，边框只留在内侧。
 fn dock_body(t: &Target, x: f32, y: f32, w: f32, h: f32, r: f32, dock_right: bool) {
-    let shadow_x = if dock_right { x - 2.0 } else { x + 2.0 };
-    t.fill_round(shadow_x, y - 1.0, w + 2.0, h + 2.0, r + 1.0, rgba(0, 0, 0, 7));
+    // 多层递减的柔和阴影，只往屏幕内侧扩散（外侧被屏幕边缘裁掉）
+    for i in 0..4 {
+        let pad = (4 - i) as f32 * 0.7;
+        let a = (12 / (i + 1) as u32).max(2) as u8;
+        let sx = if dock_right { x - pad } else { x + 1.0 };
+        t.fill_round(sx, y - pad, w + pad - 1.0, h + pad * 2.0, r + pad, rgba(0, 0, 0, a));
+    }
     t.fill_round(x, y, w, h, r, rgba(255, 255, 255, 255));
-    t.stroke_round(x + 0.5, y + 0.5, w - 1.0, h - 1.0, r, rgba(0, 0, 0, 20), 1.0);
+    t.stroke_round(x + 0.5, y + 0.5, w - 1.0, h - 1.0, r, rgba(0, 0, 0, 13), 0.75);
 
+    // 贴屏幕的一侧切成直角；不再画横线——缩放后那两条线显得很脏
     let cw = r + 1.0;
-    let line = rgba(0, 0, 0, 20);
     if dock_right {
-        t.fill_rect(x + w - cw, y - 1.0, cw, h + 2.0, rgba(255, 255, 255, 255));
-        t.fill_rect(x + w - cw, y + 0.5, cw, 1.0, line);
-        t.fill_rect(x + w - cw, y + h - 1.5, cw, 1.0, line);
+        t.fill_rect(x + w - cw, y, cw, h, rgba(255, 255, 255, 255));
     } else {
-        t.fill_rect(x, y - 1.0, cw, h + 2.0, rgba(255, 255, 255, 255));
-        t.fill_rect(x, y + 0.5, cw, 1.0, line);
-        t.fill_rect(x, y + h - 1.5, cw, 1.0, line);
+        t.fill_rect(x, y, cw, h, rgba(255, 255, 255, 255));
     }
 }
 
@@ -144,8 +154,8 @@ pub fn draw_dock(t: &Target, up: f64, down: f64, dock_right: bool, radius: f32, 
     let strip_y = y + (CARD_H - DOCK_H) / 2.0;
     // 上半段是上传，下半段是下载
     let half_h = (DOCK_H - 10.0) / 2.0;
-    dash_half(t, strip_x + 5.5, 5.0, strip_y + 3.0, half_h, up, UP);
-    dash_half(t, strip_x + 5.5, 5.0, strip_y + 7.0 + half_h, half_h, down, DOWN);
+    dash_half(t, strip_x + 6.0, 4.0, strip_y + 3.0, half_h, up, UP);
+    dash_half(t, strip_x + 6.0, 4.0, strip_y + 7.0 + half_h, half_h, down, DOWN);
 }
 
 fn section_header(t: &Target, x: f32, y: f32, w: f32, label: &str, radius: f32) {
