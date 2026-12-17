@@ -46,6 +46,8 @@ const TIMER_FULLSCREEN: usize = 6;
 
 thread_local! {
     static APP: RefCell<Option<Box<App>>> = const { RefCell::new(None) };
+    /// Explorer 重启后 Windows 广播的 "TaskbarCreated" 消息 id（0 表示未注册）。
+    static TASKBAR_CREATED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
@@ -599,27 +601,25 @@ impl App {
         let settings_w = (ui::SETTINGS_W * new_scale).round() as i32;
         let settings_h = (ui::SETTINGS_H * new_scale).round() as i32;
 
-        let card_surface = Surface::new(card_w, card_h);
-        let panel_surface = Surface::new(panel_w, panel_h);
-        let settings_surface = Surface::new(settings_w, settings_h);
-        let card_target = match self.renderer.target(card_surface.dc, card_w, card_h, new_dpi) {
-            Ok(t) => t,
+        // 全部成功后才替换，失败保留旧表面/目标，避免半更新状态。
+        let (card_surface, card_target) = match make_surface_target(&self.renderer, card_w, card_h, new_dpi) {
+            Ok(p) => p,
             Err(e) => {
-                gfx::log(&format!("rebuild card target failed: {e:?}"));
+                gfx::log(&format!("rebuild card surface failed: {e:?}"));
                 return;
             }
         };
-        let panel_target = match self.renderer.target(panel_surface.dc, panel_w, panel_h, new_dpi) {
-            Ok(t) => t,
+        let (panel_surface, panel_target) = match make_surface_target(&self.renderer, panel_w, panel_h, new_dpi) {
+            Ok(p) => p,
             Err(e) => {
-                gfx::log(&format!("rebuild panel target failed: {e:?}"));
+                gfx::log(&format!("rebuild panel surface failed: {e:?}"));
                 return;
             }
         };
-        let settings_target = match self.renderer.target(settings_surface.dc, settings_w, settings_h, new_dpi) {
-            Ok(t) => t,
+        let (settings_surface, settings_target) = match make_surface_target(&self.renderer, settings_w, settings_h, new_dpi) {
+            Ok(p) => p,
             Err(e) => {
-                gfx::log(&format!("rebuild settings target failed: {e:?}"));
+                gfx::log(&format!("rebuild settings surface failed: {e:?}"));
                 return;
             }
         };
@@ -709,6 +709,17 @@ fn tray_menu(hwnd: HWND, at: (i32, i32)) -> u32 {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // Explorer 重启后托盘图标会被系统清掉，收到 TaskbarCreated 时用现有 HICON
+    // 重新 NIM_ADD，不需要重新建图标（避免 HICON 泄漏）。
+    let tb = TASKBAR_CREATED.get();
+    if tb != 0 && msg == tb {
+        // 广播会到三块顶层窗口，只在 card 上响应，避免 3 次 NIM_ADD。
+        let is_card = with_app(|a| a.card.hwnd == hwnd).unwrap_or(false);
+        if is_card {
+            with_app(|a| tray::add(a.card.hwnd, a.tray_icon));
+        }
+        return LRESULT(0);
+    }
     let kind = with_app(|a| a.kind(hwnd)).flatten();
     match msg {
         WM_NCHITTEST => {
@@ -960,6 +971,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
             // 全屏游戏改分辨率 / 任务栏挪位置 / 缩放比例变化后，按新 DPI 重建并重新贴边
             with_app(|a| {
+                // WM_SETTINGCHANGE 在 Windows 上广播得非常频繁。只有位置/贴边真的
+                // 变了才写盘，否则每次都写 config.json（日志里曾出现同坐标数百次）。
+                let old = (a.cfg.x, a.cfg.y, a.cfg.dock);
                 let new_dpi = win32::dpi_for_window(a.card.hwnd);
                 if (new_dpi - a.sys_dpi).abs() > 0.5 {
                     a.rebuild(new_dpi);
@@ -975,14 +989,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 a.card.y = a.card.y.clamp(wa.top, (wa.bottom - a.card.h).max(wa.top));
                 a.cfg.x = Some(a.card.x);
                 a.cfg.y = Some(a.card.y);
-                a.cfg.save();
+                let changed = old != (a.cfg.x, a.cfg.y, a.cfg.dock);
+                if changed {
+                    a.cfg.save();
+                }
                 if IsWindowVisible(a.card.hwnd).as_bool() {
                     a.draw_card();
                 }
-                gfx::log(&format!(
-                    "display change: dock={:?} card={},{}",
-                    a.cfg.dock, a.card.x, a.card.y
-                ));
+                if changed {
+                    gfx::log(&format!(
+                        "display change: dock={:?} card={},{}",
+                        a.cfg.dock, a.card.x, a.card.y
+                    ));
+                }
             });
             LRESULT(0)
         }
@@ -1049,6 +1068,44 @@ fn create_window(class: PCWSTR, w: i32, h: i32, x: i32, y: i32) -> Result<HWND> 
     }
 }
 
+/// 建一块「表面 + 渲染目标」，带短暂重试。开机登录瞬间 GDI/显示驱动可能尚未
+/// 就绪，CreateCompatibleDC/SelectObject/BindDC 会静默失败（旧版拿着坏句柄在
+/// Drop 时崩溃）。最多重试约 5 秒让系统缓过来，仍失败才返回 Err。
+fn make_surface_target(renderer: &Renderer, w: i32, h: i32, dpi: f32) -> Result<(Surface, Target)> {
+    let mut last = None;
+    for _ in 0..20 {
+        match Surface::new(w, h).and_then(|s| {
+            let dc = s.dc;
+            renderer.target(dc, w, h, dpi).map(|t| (s, t))
+        }) {
+            Ok(pair) => return Ok(pair),
+            Err(e) => {
+                gfx::log(&format!("make_surface_target {w}x{h} attempt failed: {e:?}"));
+                last = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| {
+        windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(31))
+    }))
+}
+
+/// 建一块「窗口 + 表面 + 渲染目标」。
+fn create_win(
+    renderer: &Renderer,
+    class: PCWSTR,
+    w: i32,
+    h: i32,
+    x: i32,
+    y: i32,
+    dpi: f32,
+) -> Result<Win> {
+    let hwnd = create_window(class, w, h, x, y)?;
+    let (surface, target) = make_surface_target(renderer, w, h, dpi)?;
+    Ok(Win { hwnd, x, y, w, h, surface, target })
+}
+
 /// 把一块分层表面按浅灰底合成后写成 BMP（截图用，不依赖桌面）。
 fn save_bmp(s: &Surface, path: &str, bg: (u8, u8, u8)) {
     let (w, h) = (s.w, s.h);
@@ -1099,8 +1156,7 @@ fn take_shots(dir: &str, scale: f32) -> Result<()> {
 
     let cw = px(ui::CARD_W + ui::CARD_MARGIN * 2.0);
     let ch = px(ui::CARD_H + ui::CARD_MARGIN * 2.0);
-    let card = Surface::new(cw, ch);
-    let t = renderer.target(card.dc, cw, ch, dpi)?;
+    let (card, t) = make_surface_target(&renderer, cw, ch, dpi)?;
     t.begin();
     ui::draw_card(&t, up, down, 6.0);
     t.end();
@@ -1108,8 +1164,7 @@ fn take_shots(dir: &str, scale: f32) -> Result<()> {
 
     let pw = px(ui::PANEL_W);
     let ph = px(ui::PANEL_H);
-    let panel = Surface::new(pw, ph);
-    let t = renderer.target(panel.dc, pw, ph, dpi)?;
+    let (panel, t) = make_surface_target(&renderer, pw, ph, dpi)?;
     t.begin();
     ui::draw_panel(&t, up, down, &rows, &rows, 6.0, false);
     t.end();
@@ -1117,8 +1172,7 @@ fn take_shots(dir: &str, scale: f32) -> Result<()> {
 
     let sw = px(ui::SETTINGS_W);
     let sh = px(ui::SETTINGS_H);
-    let settings = Surface::new(sw, sh);
-    let t = renderer.target(settings.dc, sw, sh, dpi)?;
+    let (settings, t) = make_surface_target(&renderer, sw, sh, dpi)?;
     t.begin();
     ui::draw_settings(&t, false, 252, 6.0, 1.0, 0);
     t.end();
@@ -1126,8 +1180,7 @@ fn take_shots(dir: &str, scale: f32) -> Result<()> {
 
     let dw = px(ui::CARD_W + ui::CARD_MARGIN * 2.0);
     let dh = px(ui::CARD_H + ui::CARD_MARGIN * 2.0);
-    let dock = Surface::new(dw, dh);
-    let t = renderer.target(dock.dc, dw, dh, dpi)?;
+    let (dock, t) = make_surface_target(&renderer, dw, dh, dpi)?;
     t.begin();
     ui::draw_dock(&t, up, down, true, 6.0, 0.0);
     t.end();
@@ -1163,6 +1216,12 @@ fn main() -> Result<()> {
 
     register_classes();
 
+    // Explorer 重启后广播此消息，用来恢复托盘图标。
+    unsafe {
+        let mut name: Vec<u16> = "TaskbarCreated".encode_utf16().chain(std::iter::once(0)).collect();
+        TASKBAR_CREATED.set(RegisterWindowMessageW(PCWSTR(name.as_mut_ptr())));
+    }
+
     let renderer = Renderer::new()?;
     let sampler = Sampler::start();
     let mut cfg = Config::load();
@@ -1190,32 +1249,16 @@ fn main() -> Result<()> {
     cfg.x = Some(x);
     cfg.y = Some(y);
 
-    let card_hwnd = create_window(CARD_CLASS, card_w, card_h, x, y)?;
-    let card_surface = Surface::new(card_w, card_h);
-    let card_target = renderer.target(card_surface.dc, card_w, card_h, dpi)?;
+    let card = create_win(&renderer, CARD_CLASS, card_w, card_h, x, y, dpi)?;
+    let panel = create_win(&renderer, PANEL_CLASS, panel_w, panel_h, 0, 0, dpi)?;
+    let settings = create_win(&renderer, SETTINGS_CLASS, settings_w, settings_h, 0, 0, dpi)?;
 
-    let panel_hwnd = create_window(PANEL_CLASS, panel_w, panel_h, 0, 0)?;
-    let panel_surface = Surface::new(panel_w, panel_h);
-    let panel_target = renderer.target(panel_surface.dc, panel_w, panel_h, dpi)?;
-
-    let settings_hwnd = create_window(SETTINGS_CLASS, settings_w, settings_h, 0, 0)?;
-    let settings_surface = Surface::new(settings_w, settings_h);
-    let settings_target = renderer.target(settings_surface.dc, settings_w, settings_h, dpi)?;
-
-    let tray_icon = tray::install(card_hwnd);
+    let tray_icon = tray::install(card.hwnd);
 
     let app = App {
-        card: Win { hwnd: card_hwnd, x, y, w: card_w, h: card_h, surface: card_surface, target: card_target },
-        panel: Win { hwnd: panel_hwnd, x: 0, y: 0, w: panel_w, h: panel_h, surface: panel_surface, target: panel_target },
-        settings: Win {
-            hwnd: settings_hwnd,
-            x: 0,
-            y: 0,
-            w: settings_w,
-            h: settings_h,
-            surface: settings_surface,
-            target: settings_target,
-        },
+        card,
+        panel,
+        settings,
         renderer,
         sampler,
         cfg,

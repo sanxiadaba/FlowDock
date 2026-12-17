@@ -75,8 +75,20 @@ fn extract(path: &str) -> Option<IconData> {
         }
         let (w, h) = (bm.bmWidth, bm.bmHeight);
 
+        // 登录/低内存阶段这两个调用可能静默返回 NULL，旧版直接把空 dc 传进
+        // GetDIBits，虽然多半只返回 0，但属于未定义行为边缘。这里显式校验，
+        // 失败就跳过图标提取（面板只是少一个图标，不影响主程序）。
         let screen = GetDC(None);
+        if screen.is_invalid() {
+            cleanup(ii, hicon);
+            return None;
+        }
         let dc = CreateCompatibleDC(Some(screen));
+        if dc.is_invalid() {
+            ReleaseDC(None, screen);
+            cleanup(ii, hicon);
+            return None;
+        }
 
         let mut bmi = BITMAPINFO::default();
         bmi.bmiHeader.biSize = std::mem::size_of::<windows::Win32::Graphics::Gdi::BITMAPINFOHEADER>() as u32;

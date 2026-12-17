@@ -2,15 +2,22 @@
 
 use std::ffi::c_void;
 
+use windows::core::Result;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_TRAY: u32 = WM_APP + 1;
+
+/// 把当前线程的 LastError 包成 windows::core::Error，供 GDI 句柄校验失败时返回。
+fn gdi_error() -> windows::core::Error {
+    let code = unsafe { GetLastError().0 };
+    windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(code))
+}
 
 /// 前台是不是全屏应用（游戏 / 播放器 / 演示），是的话悬浮窗要自动藏起来。
 ///
@@ -82,9 +89,17 @@ pub struct Surface {
 }
 
 impl Surface {
-    pub fn new(w: i32, h: i32) -> Self {
+    pub fn new(w: i32, h: i32) -> Result<Self> {
         unsafe {
+            // 登录瞬间显示驱动可能还没就绪，这几个 GDI 调用都可能静默返回
+            // NULL/HGDI_ERROR。旧版不校验就把坏句柄传下去，SelectObject 返回
+            // HGDI_ERROR 存进 old，Drop 里再传给 GDI32!GdiGetEntry 越界读取，
+            // 表现为 0xc0000005 @ GDI32+0x26cc 的闪退。这里逐个校验，失败即
+            // 释放已取得的资源并返回 Err，由调用方重试。
             let dc = CreateCompatibleDC(None);
+            if dc.is_invalid() {
+                return Err(gdi_error());
+            }
             let mut bmi = BITMAPINFO::default();
             bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
             bmi.bmiHeader.biWidth = w;
@@ -94,10 +109,24 @@ impl Surface {
             bmi.bmiHeader.biCompression = 0; // BI_RGB
 
             let mut bits: *mut c_void = std::ptr::null_mut();
-            let dib = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
-                .expect("CreateDIBSection failed");
+            let dib = match CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = DeleteDC(dc);
+                    return Err(e);
+                }
+            };
+            if dib.is_invalid() {
+                let _ = DeleteDC(dc);
+                return Err(gdi_error());
+            }
             let old = SelectObject(dc, dib.into());
-            Surface { w, h, dc, dib, old, bits: bits as *mut u32 }
+            if old.is_invalid() {
+                let _ = DeleteObject(dib.into());
+                let _ = DeleteDC(dc);
+                return Err(gdi_error());
+            }
+            Ok(Surface { w, h, dc, dib, old, bits: bits as *mut u32 })
         }
     }
 
@@ -146,9 +175,18 @@ impl Surface {
 impl Drop for Surface {
     fn drop(&mut self) {
         unsafe {
-            SelectObject(self.dc, self.old);
-            let _ = DeleteObject(self.dib.into());
-            let _ = DeleteDC(self.dc);
+            // 每个句柄都可能无效（构造失败路径或部分 GDI 调用在登录阶段失败）。
+            // 把无效句柄交给 SelectObject/DeleteObject 会再次触发 GdiGetEntry
+            // 越界访问，所以这里逐个校验后再调用。
+            if !self.dc.is_invalid() && !self.old.is_invalid() {
+                let _ = SelectObject(self.dc, self.old);
+            }
+            if !self.dib.is_invalid() {
+                let _ = DeleteObject(self.dib.into());
+            }
+            if !self.dc.is_invalid() {
+                let _ = DeleteDC(self.dc);
+            }
         }
     }
 }
@@ -157,8 +195,14 @@ impl Drop for Surface {
 pub fn primary_scale() -> f32 {
     unsafe {
         let dc = GetDC(None);
-        let dpi = GetDeviceCaps(Some(dc), LOGPIXELSX) as f32;
-        ReleaseDC(None, dc);
+        // 登录阶段 GetDC 可能返回 NULL；不要把空 DC 传给 GetDeviceCaps。
+        let dpi = if dc.is_invalid() {
+            GetDpiForSystem() as f32
+        } else {
+            let d = GetDeviceCaps(Some(dc), LOGPIXELSX) as f32;
+            ReleaseDC(None, dc);
+            d
+        };
         (dpi / 96.0).max(1.0)
     }
 }

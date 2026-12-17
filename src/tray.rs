@@ -17,6 +17,13 @@ pub fn install(hwnd: HWND) -> HICON {
             HICON::default()
         }
     };
+    add(hwnd, icon);
+    icon
+}
+
+/// 用已有 HICON 重新注册托盘图标（Explorer 重启后 TaskbarCreated 用到）。
+/// 不在这里新建图标，避免重复 install 造成 HICON 泄漏。
+pub fn add(hwnd: HWND, icon: HICON) {
     unsafe {
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -32,7 +39,6 @@ pub fn install(hwnd: HWND) -> HICON {
             crate::gfx::log("NIM_ADD failed");
         }
     }
-    icon
 }
 
 pub fn remove(hwnd: HWND) {

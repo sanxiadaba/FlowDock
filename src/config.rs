@@ -89,6 +89,8 @@ pub fn apply_autostart(enabled: bool) -> bool {
   <Triggers>
     <LogonTrigger>
       <Enabled>true</Enabled>
+      <!-- 登录后稍等再启动，避开显示驱动/桌面尚未就绪的窗口 -->
+      <Delay>PT15S</Delay>
     </LogonTrigger>
   </Triggers>
   <Principals>
