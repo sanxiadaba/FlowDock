@@ -6,9 +6,10 @@ use windows::core::Result;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
-use windows::Win32::UI::Shell::{
-    SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_TRAY: u32 = WM_APP + 1;
@@ -19,17 +20,19 @@ fn gdi_error() -> windows::core::Error {
     windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(code))
 }
 
-/// 前台是不是全屏应用（游戏 / 播放器 / 演示），是的话悬浮窗要自动藏起来。
+/// 前台是不是「应该让悬浮窗让路」的全屏游戏。
 ///
-/// 两条判据：系统的免打扰状态（`SHQueryUserNotificationState`，Windows 自己就用它
-/// 判断“现在别弹通知”），以及前台窗口是否铺满它所在的显示器。
+/// 只隐藏两类：
+///   1. 独占全屏 D3D 游戏（Windows 明确报告 QUNS_RUNNING_D3D_FULL_SCREEN）；
+///   2. 铺满整屏的无边框窗口，且进程路径看起来是游戏（无边框游戏）。
+///
+/// 不再用 QUNS_BUSY / QUNS_PRESENTATION_MODE：Windows 对「任意全屏窗口」
+/// （F11 浏览器、播放器、演示、甚至一个铺屏窗体）都会置 BUSY，实测会让悬浮窗
+/// 在普通全屏场景下直接消失，与「只有游戏才隐藏」的期望相反。
 pub fn foreground_fullscreen(own: &[HWND]) -> bool {
     unsafe {
         if let Ok(state) = SHQueryUserNotificationState() {
-            if state == QUNS_BUSY
-                || state == QUNS_RUNNING_D3D_FULL_SCREEN
-                || state == QUNS_PRESENTATION_MODE
-            {
+            if state == QUNS_RUNNING_D3D_FULL_SCREEN {
                 return true;
             }
         }
@@ -71,11 +74,56 @@ pub fn foreground_fullscreen(own: &[HWND]) -> bool {
         }
         let m = mi.rcMonitor;
         let tol = 2;
-        wr.left <= m.left + tol
+        let covers = wr.left <= m.left + tol
             && wr.top <= m.top + tol
             && wr.right >= m.right - tol
-            && wr.bottom >= m.bottom - tol
+            && wr.bottom >= m.bottom - tol;
+        // 铺满屏幕还不够：F11 浏览器、全屏播放器也会铺满。只有前台进程路径
+        // 带游戏平台特征（Steam/Epic/…）才当成无边框游戏并让路。
+        covers && foreground_process_is_game(fg)
     }
+}
+
+/// 取前台窗口进程的完整路径，判断是否为常见游戏平台下的程序。
+/// 取不到路径时一律返回 false —— 宁可跟普通全屏应用共存，也不要误隐藏悬浮窗。
+unsafe fn foreground_process_is_game(hwnd: HWND) -> bool {
+    let mut pid = 0u32;
+    let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == 0 {
+        return false;
+    }
+    let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+        return false;
+    };
+    let mut buf = [0u16; 32768];
+    let mut len = buf.len() as u32;
+    let ok = QueryFullProcessImageNameW(
+        handle,
+        PROCESS_NAME_FORMAT(0),
+        windows::core::PWSTR(buf.as_mut_ptr()),
+        &mut len,
+    )
+    .is_ok();
+    let _ = CloseHandle(handle);
+    if !ok || len == 0 || len as usize > buf.len() {
+        return false;
+    }
+    let path = String::from_utf16_lossy(&buf[..len as usize]).to_lowercase();
+    // 只收窄到常见游戏平台目录。故意不放泛化的 "game" 子串：GameMaker、
+    // 任意装在 Games 目录下的普通程序都会命中，违背「普通全屏不隐藏」。
+    // 代价是装在自定义目录的无边框游戏可能识别不到——宁可让它继续贴边显示。
+    const GAME_MARKERS: &[&str] = &[
+        "steamapps",
+        "epic games",
+        "gog galaxy",
+        "battle.net",
+        "riot games",
+        "ubisoft",
+        "origin games",
+        "xboxgames",
+        "游戏",
+    ];
+    GAME_MARKERS.iter().any(|m| path.contains(m))
 }
 
 /// 一块 32bpp 预乘 ARGB 的 DIB 表面，配合 UpdateLayeredWindow 实现圆角+阴影。
